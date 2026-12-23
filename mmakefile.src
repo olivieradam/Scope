@@ -22,7 +22,7 @@ USER_CPPFLAGS := -DADATE="\"$(shell date '+%d.%m.%Y')\""
 
 %build_progs mmake=contrib-sci-scope \
     files=$(FILES) targetdir=$(EXEDIR) \
-    uselibs="mui"
+    uselibs="mui ahi"
 
 %common
 
