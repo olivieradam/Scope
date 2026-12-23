@@ -288,15 +288,26 @@ BOOPSI_DISPATCHER_END
 
 BOOL InitAHI(void)
 {
-    AHIBase = OpenLibrary(AHINAME, 4);
-    if (!AHIBase) return FALSE;
+    AHImp = CreateMsgPort();
+    if (!AHImp) return FALSE;
+
+    AHIio = (struct AHIRequest *)CreateIORequest(AHImp, sizeof(struct AHIRequest));
+    if (!AHIio) return FALSE;
+
+    AHIio->ahir_Version = 4;
+    /* AHI_NO_UNIT opens ahi.device purely to get AHIBase without locking hardware */
+    AHI_dev_open = OpenDevice(AHINAME, AHI_NO_UNIT, (struct IORequest *)AHIio, 0);
+    if (AHI_dev_open != 0)
+        return FALSE;
+
+    AHIBase = (struct Library *)AHIio->ahir_Std.io_Device;
 
     main_task = FindTask(NULL);
     ahi_sigbit = AllocSignal(-1);
     if (ahi_sigbit == -1) return FALSE;
     ahi_sig = 1L << ahi_sigbit;
 
-    /* Allocate shared audio control using default mixing mode (non-exclusive) */
+    /* Allocate shared audio control using default mixing mode */
     actrl = AHI_AllocAudio(
         AHIA_AudioID,    AHI_DEFAULT_ID,
         AHIA_MixFreq,    SAMPLE_FREQ,
@@ -327,11 +338,22 @@ void CleanupAHI(void)
         FreeSignal(ahi_sigbit);
         ahi_sigbit = -1;
     }
-    if (AHIBase)
+    if (AHI_dev_open == 0)
     {
-        CloseLibrary(AHIBase);
-        AHIBase = NULL;
+        CloseDevice((struct IORequest *)AHIio);
+        AHI_dev_open = -1;
     }
+    if (AHIio)
+    {
+        DeleteIORequest((struct IORequest *)AHIio);
+        AHIio = NULL;
+    }
+    if (AHImp)
+    {
+        DeleteMsgPort(AHImp);
+        AHImp = NULL;
+    }
+    AHIBase = NULL;
 }
 
 void CopyLatestFromRing(WORD *dst, ULONG count)
