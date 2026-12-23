@@ -2,7 +2,7 @@
     Copyright (C) 2026, The AROS Development Team.
     All rights reserved.
 
-    Toy Scope - Real-time AHI Oscilloscope (Gain, Timebase, Trigger, Y-Offset, Hold)
+    Toy Scope - Non-blocking Shared AHI Oscilloscope
 */
 
 #define MUIMASTER_YES_INLINE_STDARG
@@ -22,20 +22,23 @@
 #include <graphics/gfx.h>
 #include <graphics/rastport.h>
 #include <graphics/gfxmacros.h>
+#include <utility/hooks.h>
 #include <proto/exec.h>
 #include <proto/intuition.h>
 #include <proto/graphics.h>
 #include <proto/muimaster.h>
+#include <proto/ahi.h>
 #include <clib/alib_protos.h>
 
 #include <libraries/mui.h>
 #include <devices/ahi.h>
 
-TEXT version[] = "$VER: Scope 1.06 (23.12.2026)";
+TEXT version[] = "$VER: Scope 1.07 (23.12.2026)";
 
 struct Library *MUIMasterBase;
 struct GfxBase *GfxBase;
 struct IntuitionBase *IntuitionBase;
+struct Library *AHIBase;
 
 static Object *app, *wnd, *scope_obj;
 static Object *knob_gain, *txt_gain;
@@ -55,26 +58,75 @@ static Object *btn_hold;
 #define ID_YPOS_CHANGED 4
 #define ID_HOLD_TOGGLED 5
 
-/* Buffers audio */
-static WORD audio_buf[2][CAPTURE_SAMPLES];
+/* Ring buffer for lock-free transfer from AHI RecordHook to Main Task */
+static WORD ring_buf[CAPTURE_SAMPLES * 2];
+static volatile ULONG ring_write_pos = 0;
+
 static WORD frozen_buf[CAPTURE_SAMPLES];
 static WORD display_buf[MAX_VISIBLE];
-static int active_buf = 0;
 static BOOL has_frozen_data = FALSE;
 
-/* Parametres de l'oscilloscope */
+/* Scope parameters */
 static IPTR gain_x10 = 10;           /* 10 = 1.0x ... 100 = 10.0x */
-static IPTR visible_samples = 1024;  /* Fenetre temporelle affichee */
-static IPTR trigger_pct = 5;         /* Seuil en % (0 a 90%) */
-static IPTR y_offset_pct = 0;        /* Decalage vertical en % (-50 a +50%) */
-static IPTR is_held = FALSE;         /* Etat du bouton Hold */
+static IPTR visible_samples = 1024;  /* Displayed sample window */
+static IPTR trigger_pct = 5;         /* Trigger threshold % (0 to 90%) */
+static IPTR y_offset_pct = 0;        /* Vertical offset % (-50 to +50%) */
+static IPTR is_held = FALSE;         /* Hold/Pause toggle state */
 
-static struct MsgPort *AHImp = NULL;
-static struct AHIRequest *AHIio = NULL;
-static BYTE AHI_open = -1;
+/* AHI Library handles */
+static struct AHIAudioCtrl *actrl = NULL;
+static struct Task *main_task = NULL;
+static LONG ahi_sigbit = -1;
+static ULONG ahi_sig = 0;
+static volatile ULONG samples_since_signal = 0;
 
 /* =========================================================================
-   Classe MUI personnalisee pour l'ecran d'oscilloscope avec grille graduee
+   AHI Record Hook (Runs in AHI audio task - DO NOT call MUI/Zune here!)
+   ========================================================================= */
+
+AROS_UFH3(IPTR, RecordHookFunc,
+    AROS_UFHA(struct Hook *, hook, A0),
+    AROS_UFHA(struct AHIAudioCtrl *, ctrl, A2),
+    AROS_UFHA(struct AHIRecordMessage *, msg, A1))
+{
+    AROS_USERFUNC_INIT
+
+    if (msg && msg->ahirm_Buffer && msg->ahirm_Length > 0 && !is_held)
+    {
+        const WORD *src = (const WORD *)msg->ahirm_Buffer;
+        ULONG count = msg->ahirm_Length;
+        ULONG wpos = ring_write_pos;
+
+        /* Copy mono 16-bit samples into circular buffer */
+        for (ULONG i = 0; i < count; i++)
+        {
+            ring_buf[wpos] = src[i];
+            wpos = (wpos + 1) % (CAPTURE_SAMPLES * 2);
+        }
+        ring_write_pos = wpos;
+        samples_since_signal += count;
+
+        /* Wake up Zune UI roughly every ~2048 samples (~21 FPS at 44.1 kHz) */
+        if (samples_since_signal >= 2048 && main_task && ahi_sig)
+        {
+            samples_since_signal = 0;
+            Signal(main_task, ahi_sig);
+        }
+    }
+
+    return 0;
+    AROS_USERFUNC_EXIT
+}
+
+static struct Hook RecordHook = {
+    { NULL, NULL },
+    (HOOKFUNC)RecordHookFunc,
+    NULL,
+    NULL
+};
+
+/* =========================================================================
+   Custom MUI Scope Class with Graticule
    ========================================================================= */
 
 #define MUIM_Scope_UpdateData (TAG_USER + 1)
@@ -142,11 +194,11 @@ static ULONG Scope_Draw(struct IClass *cl, Object *obj, struct MUIP_Draw *msg)
         if (width <= 4 || height <= 4)
             return 0;
 
-        /* 1. Effacer l'interieur avec la couleur de fond sombre (SHADOWPEN) */
+        /* 1. Background */
         SetAPen(rp, _pens(obj)[MPEN_SHADOW]);
         RectFill(rp, left, top, right, bottom);
 
-        /* 2. Dessiner la grille graduee (10 colonnes x 8 lignes) */
+        /* 2. Graticule (10x8 divisions) */
         SetAPen(rp, _pens(obj)[MPEN_HALFSHADOW]);
 
         for (int col = 1; col < 10; col++)
@@ -165,7 +217,7 @@ static ULONG Scope_Draw(struct IClass *cl, Object *obj, struct MUIP_Draw *msg)
             Draw(rp, right, y);
         }
 
-        /* Ligne de reference 0V decalee (si ypos_pct != 0) */
+        /* Offset 0V reference line */
         WORD base_y = mid_y - (WORD)((data->ypos_pct * (height / 2)) / 100);
         if (data->ypos_pct != 0 && base_y >= top && base_y <= bottom)
         {
@@ -175,7 +227,7 @@ static ULONG Scope_Draw(struct IClass *cl, Object *obj, struct MUIP_Draw *msg)
             Draw(rp, right, base_y);
         }
 
-        /* 3. Ligne repere du niveau de Trigger (si actif) */
+        /* 3. Trigger threshold line */
         if (data->trig_pct > 0)
         {
             WORD trig_y = base_y - (WORD)((data->trig_pct * (height / 2)) / 100);
@@ -190,7 +242,7 @@ static ULONG Scope_Draw(struct IClass *cl, Object *obj, struct MUIP_Draw *msg)
 
         SetDrPt(rp, 0xFFFF);
 
-        /* 4. Tracer la forme d'onde avec decalage vertical */
+        /* 4. Waveform trace */
         if (data->samples && data->count > 1)
         {
             SetAPen(rp, _pens(obj)[MPEN_SHINE]);
@@ -231,50 +283,67 @@ BOOPSI_DISPATCHER(IPTR, Scope_Dispatcher, cl, obj, msg)
 BOOPSI_DISPATCHER_END
 
 /* =========================================================================
-   Gestion Audio AHI
+   Shared AHI Library Initialization & Cleanup
    ========================================================================= */
 
 BOOL InitAHI(void)
 {
-    AHImp = CreateMsgPort();
-    if (!AHImp) return FALSE;
+    AHIBase = OpenLibrary(AHINAME, 4);
+    if (!AHIBase) return FALSE;
 
-    AHIio = (struct AHIRequest *)CreateIORequest(AHImp, sizeof(struct AHIRequest));
-    if (!AHIio) return FALSE;
+    main_task = FindTask(NULL);
+    ahi_sigbit = AllocSignal(-1);
+    if (ahi_sigbit == -1) return FALSE;
+    ahi_sig = 1L << ahi_sigbit;
 
-    AHIio->ahir_Version = 4;
-    AHI_open = OpenDevice(AHINAME, AHI_DEFAULT_UNIT, (struct IORequest *)AHIio, 0);
-    if (AHI_open != 0) return FALSE;
+    /* Allocate shared audio control using default mixing mode (non-exclusive) */
+    actrl = AHI_AllocAudio(
+        AHIA_AudioID,    AHI_DEFAULT_ID,
+        AHIA_MixFreq,    SAMPLE_FREQ,
+        AHIA_Channels,   1,
+        AHIA_Sounds,     1,
+        AHIA_RecordFunc, (IPTR)&RecordHook,
+        TAG_DONE);
+
+    if (!actrl) return FALSE;
+
+    /* Start shared recording */
+    if (AHI_ControlAudio(actrl, AHIC_Record, TRUE, TAG_DONE) != AHIE_OK)
+        return FALSE;
 
     return TRUE;
 }
 
-void StartAsyncRecord(int buf_idx)
-{
-    AHIio->ahir_Std.io_Message.mn_Node.ln_Pri = 0;
-    AHIio->ahir_Std.io_Command = CMD_READ;
-    AHIio->ahir_Std.io_Data    = audio_buf[buf_idx];
-    AHIio->ahir_Std.io_Length  = CAPTURE_SAMPLES * sizeof(WORD);
-    AHIio->ahir_Std.io_Offset  = 0;
-    AHIio->ahir_Type           = AHIST_M16S;
-    AHIio->ahir_Frequency      = SAMPLE_FREQ;
-
-    SendIO((struct IORequest *)AHIio);
-}
-
 void CleanupAHI(void)
 {
-    if (AHI_open == 0)
+    if (actrl)
     {
-        if (!CheckIO((struct IORequest *)AHIio))
-        {
-            AbortIO((struct IORequest *)AHIio);
-            WaitIO((struct IORequest *)AHIio);
-        }
-        CloseDevice((struct IORequest *)AHIio);
+        AHI_ControlAudio(actrl, AHIC_Record, FALSE, TAG_DONE);
+        AHI_FreeAudio(actrl);
+        actrl = NULL;
     }
-    if (AHIio) DeleteIORequest((struct IORequest *)AHIio);
-    if (AHImp) DeleteMsgPort(AHImp);
+    if (ahi_sigbit != -1)
+    {
+        FreeSignal(ahi_sigbit);
+        ahi_sigbit = -1;
+    }
+    if (AHIBase)
+    {
+        CloseLibrary(AHIBase);
+        AHIBase = NULL;
+    }
+}
+
+void CopyLatestFromRing(WORD *dst, ULONG count)
+{
+    ULONG total = CAPTURE_SAMPLES * 2;
+    ULONG wpos = ring_write_pos;
+    ULONG start = (wpos + total - count) % total;
+
+    for (ULONG i = 0; i < count; i++)
+    {
+        dst[i] = ring_buf[(start + i) % total];
+    }
 }
 
 void ProcessWaveform(const WORD *src, WORD *dst, ULONG vis_count)
@@ -339,7 +408,7 @@ void UpdateLabels(void)
 }
 
 /* =========================================================================
-   Programme Principal
+   Main Program
    ========================================================================= */
 
 int main(void)
@@ -373,18 +442,15 @@ int main(void)
             MUIA_Window_Title, (IPTR) "Scope",
             MUIA_Window_ID, MAKE_ID('S', 'C', 'O', 'P'),
             WindowContents, (IPTR)(HGroup,
-                /* Groupe conteneur avec bordure simple configurable Zune */
                 Child, (IPTR)(VGroup,
                     GroupFrame,
                     Child, (IPTR)scope_obj,
                 End),
-                /* Panneau de reglages : Grille 2x2 de Knobs (2 de haut) + Bouton Hold */
                 Child, (IPTR)(VGroup,
                     MUIA_Weight, 0,
                     GroupFrameT((IPTR)"Reglages"),
                     Child, (IPTR)VSpace(0),
                     Child, (IPTR)(ColGroup(2),
-                        /* Colonne 1, Ligne 1 : Gain */
                         Child, (IPTR)(VGroup,
                             Child, (IPTR)(knob_gain = KnobObject,
                                 MUIA_Numeric_Min, 10,
@@ -396,7 +462,6 @@ int main(void)
                                 MUIA_Text_Contents, (IPTR)"Gain: 1.0x",
                             End),
                         End),
-                        /* Colonne 2, Ligne 1 : Base de temps */
                         Child, (IPTR)(VGroup,
                             Child, (IPTR)(knob_time = KnobObject,
                                 MUIA_Numeric_Min, MIN_VISIBLE,
@@ -408,7 +473,6 @@ int main(void)
                                 MUIA_Text_Contents, (IPTR)"Base: 23.2 ms",
                             End),
                         End),
-                        /* Colonne 1, Ligne 2 : Trigger */
                         Child, (IPTR)(VGroup,
                             Child, (IPTR)(knob_trig = KnobObject,
                                 MUIA_Numeric_Min, 0,
@@ -420,7 +484,6 @@ int main(void)
                                 MUIA_Text_Contents, (IPTR)"Trig: +5%",
                             End),
                         End),
-                        /* Colonne 2, Ligne 2 : Decalage vertical (Pos Y) */
                         Child, (IPTR)(VGroup,
                             Child, (IPTR)(knob_ypos = KnobObject,
                                 MUIA_Numeric_Min, -50,
@@ -434,7 +497,6 @@ int main(void)
                         End),
                     End),
                     Child, (IPTR)VSpace(8),
-                    /* Bouton a bascule Pause / Hold */
                     Child, (IPTR)(btn_hold = TextObject,
                         ButtonFrame,
                         MUIA_Background, MUII_ButtonBack,
@@ -453,7 +515,6 @@ int main(void)
         if (InitAHI())
         {
             ULONG sigs = 0;
-            ULONG ahi_sig = 1L << AHImp->mp_SigBit;
             ULONG ret_id;
 
             DoMethod(wnd, MUIM_Notify, MUIA_Window_CloseRequest, TRUE, (IPTR)app,
@@ -476,8 +537,6 @@ int main(void)
 
             UpdateLabels();
             set(wnd, MUIA_Window_Open, TRUE);
-
-            StartAsyncRecord(active_buf);
 
             while ((ret_id = DoMethod(app, MUIM_Application_NewInput, (IPTR)&sigs)) != MUIV_Application_ReturnID_Quit)
             {
@@ -508,6 +567,11 @@ int main(void)
                 else if (ret_id == ID_HOLD_TOGGLED)
                 {
                     GetAttr(MUIA_Selected, btn_hold, &is_held);
+                    if (actrl)
+                    {
+                        /* Stop/Resume AHI recording when paused */
+                        AHI_ControlAudio(actrl, AHIC_Record, is_held ? FALSE : TRUE, TAG_DONE);
+                    }
                     if (is_held) RefreshScopeDisplay();
                 }
 
@@ -518,23 +582,11 @@ int main(void)
 
                 if (received & ahi_sig)
                 {
-                    struct AHIRequest *req;
-                    while ((req = (struct AHIRequest *)GetMsg(AHImp)))
+                    if (!is_held)
                     {
-                        if (req->ahir_Std.io_Error == 0)
-                        {
-                            int ready_buf = active_buf;
-
-                            active_buf ^= 1;
-                            StartAsyncRecord(active_buf);
-
-                            if (!is_held)
-                            {
-                                memcpy(frozen_buf, audio_buf[ready_buf], CAPTURE_SAMPLES * sizeof(WORD));
-                                has_frozen_data = TRUE;
-                                RefreshScopeDisplay();
-                            }
-                        }
+                        CopyLatestFromRing(frozen_buf, CAPTURE_SAMPLES);
+                        has_frozen_data = TRUE;
+                        RefreshScopeDisplay();
                     }
                 }
 
