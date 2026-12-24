@@ -1,11 +1,15 @@
 ![AROS Scope](Scope.png)
 This is a Simple AROS Scope,
 
-For now it has support for AHI input (MIC for instance) in a Zune GUI. You can change gain, trigger, time and the vertical position or pause the acquisition using knobs:
+It has support for AHI input in a Zune GUI. You can change gain, trigger, time base and the vertical position or pause the acquisition using the control panel. You can also load sound datatypes (8SVX, WAVE) and play them through the scope.
 
-![AROS Scope running](Scope_runnning.png)
+It tries not to make an exclusive use of AHI.
 
-It is tested on AROS x86_64 v1 SMP, in a VirtualBox environment (Intel HDAudio adapter).
+As a bonus, on real metal, it should de able swap the AHI MIC input to the **mixer output** with the help of the *Prefs/AHI* mixer input mode, meaning you may mix output of sound applications to the scope input!
+
+![AROS Scope running](Scope_running.png)
+
+It is tested on AROS x86_64 SMP, in a VirtualBox environment (Intel HDAudio adapter).
 
 The metamake file is using The AROS Build System, so copy/clone the files in a dir under AROS/contrib sources to compile it. 
 
