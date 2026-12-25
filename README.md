@@ -5,7 +5,7 @@ It has support for AHI input in a Zune GUI. You can change gain, trigger, time b
 
 It tries not to make an exclusive use of AHI.
 
-As a bonus, on real metal, it should de able swap the AHI MIC input to the **mixer output** with the help of the *Prefs/AHI* mixer input mode, meaning you may mix output of sound applications to the scope input!
+As a bonus, on real metal, it should de able to swap the AHI MIC input for the **mixer output** with the help of the *Prefs/AHI* mixer input mode, meaning you may connect the output of sound applications to the scope input!
 
 ![AROS Scope running](Scope_running.png)
 
@@ -13,8 +13,8 @@ It is tested on AROS x86_64 SMP, in a VirtualBox environment (Intel HDAudio adap
 
 The metamake file is using The AROS Build System, so copy/clone the files in a dir under AROS/contrib sources to compile it. 
 
-Build the icon with: make contrib-sci-scope-icon
+- Build the icon with: make contrib-sci-scope-icon
 
-Build the binary with: make contrib-sci-scope
+- Build the binary with: make contrib-sci-scope
 
 Files will be created under Extras/Multimedia/Scope
