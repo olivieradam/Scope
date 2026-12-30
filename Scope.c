@@ -30,6 +30,7 @@
 #include <datatypes/datatypesclass.h>
 #include <datatypes/soundclass.h>
 #include <devices/ahi.h>
+#include <workbench/startup.h>
 
 #include <proto/exec.h>
 #include <proto/dos.h>
@@ -40,6 +41,8 @@
 #include <proto/asl.h>
 #include <proto/datatypes.h>
 #include <proto/ahi.h>
+#include <proto/icon.h>
+
 #include <clib/alib_protos.h>
 
 #include "locale.h"
@@ -117,6 +120,9 @@ static volatile ULONG samples_since_signal = 0;
 
 /* Display LED font */
 static struct TextFont *led_font = NULL;
+
+/* AppIcon support */
+static struct DiskObject *disko;
 
 /* =========================================================================
    AHI Record Hook (Runs in AHI audio task - DO NOT call MUI/Zune here!)
@@ -1047,14 +1053,25 @@ void UpdateLabels(void)
     set(txt_ypos, MUIA_Text_Contents, (IPTR)buf);
 }
 
+
+
 /* =========================================================================
    Main Program
    ========================================================================= */
 
-int main(void)
+int main(int argc, char **argv)
 {
     struct MUI_CustomClass *mcc_scope = NULL;
     struct MUI_CustomClass *mcc_led   = NULL;
+
+    static struct WBStartup *argmsg;
+    static struct WBArg *wb_arg;
+    static STRPTR cxname;
+
+    argmsg = (struct WBStartup *)argv;
+    wb_arg = argmsg->sm_ArgList;
+    cxname = wb_arg->wa_Name;
+    disko = GetDiskObject(cxname);
 
     Locale_Initialize();
 
@@ -1095,6 +1112,7 @@ int main(void)
         MUIA_Application_Author, (IPTR) "Adam",
         MUIA_Application_Description, (IPTR) _(MSG_APP_DESCRIPTION),
         MUIA_Application_Base, (IPTR) "SCOPE",
+        MUIA_Application_DiskObject, (IPTR)disko,
         MUIA_Window_Activate, TRUE,
         SubWindow, (IPTR)(wnd = WindowObject,
             MUIA_Window_Title, (IPTR) "Scope",
@@ -1388,6 +1406,7 @@ cleanup_libs:
     if (AslBase) CloseLibrary(AslBase);
     if (IntuitionBase) CloseLibrary((struct Library *)IntuitionBase);
     if (GfxBase) CloseLibrary((struct Library *)GfxBase);
+    if (disko) FreeDiskObject(disko);
     if (MUIMasterBase) CloseLibrary(MUIMasterBase);
 
     Locale_Deinitialize();
