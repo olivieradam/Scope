@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 #include <dos/dos.h>
 #include <intuition/gadgetclass.h>
@@ -34,6 +35,7 @@
 #include <proto/dos.h>
 #include <proto/intuition.h>
 #include <proto/graphics.h>
+#include <proto/diskfont.h>
 #include <proto/muimaster.h>
 #include <proto/asl.h>
 #include <proto/datatypes.h>
@@ -50,6 +52,7 @@ struct IntuitionBase *IntuitionBase;
 struct Library *AHIBase;
 struct Library *AslBase;
 struct Library *DataTypesBase;
+struct Library *DiskfontBase = NULL;
 
 static Object *app, *wnd, *scope_obj;
 static Object *knob_gain, *txt_gain;
@@ -57,6 +60,7 @@ static Object *knob_time, *txt_time;
 static Object *knob_trig, *txt_trig;
 static Object *knob_ypos, *txt_ypos;
 static Object *btn_hold, *btn_open, *txt_status;
+static Object *txt_meas_freq, *txt_meas_vpp, *txt_meas_rms;
 
 #define CAPTURE_SAMPLES 4096
 #define MAX_LIVE_VIS    2048
@@ -106,6 +110,9 @@ static struct Task *main_task = NULL;
 static LONG ahi_sigbit = -1;
 static ULONG ahi_sig = 0;
 static volatile ULONG samples_since_signal = 0;
+
+/* Display LED font */
+static struct TextFont *led_font = NULL;
 
 /* =========================================================================
    AHI Record Hook (Runs in AHI audio task - DO NOT call MUI/Zune here!)
@@ -303,6 +310,168 @@ BOOPSI_DISPATCHER(IPTR, Scope_Dispatcher, cl, obj, msg)
         case MUIM_Draw:              return Scope_Draw(cl, obj, (struct MUIP_Draw *)msg);
         case MUIM_Scope_UpdateData:  return Scope_UpdateData(cl, obj, (struct MUIP_Scope_UpdateData *)msg);
         default:                     return DoSuperMethodA(cl, obj, msg);
+    }
+}
+BOOPSI_DISPATCHER_END
+
+/* =========================================================================
+   Custom MUI LED Counter Class (Black Background, Red LED Pen & Fixed Width)
+   ========================================================================= */
+
+#define MUIM_Led_SetText (TAG_USER + 2)
+
+struct MUIP_Led_SetText
+{
+    STACKED ULONG MethodID;
+    STACKED CONST_STRPTR text;
+};
+
+struct LedData
+{
+    char text[32];
+    struct TextFont *font;
+    LONG black_pen;
+    LONG red_pen;
+    BOOL pens_allocated;
+};
+
+static ULONG Led_New(struct IClass *cl, Object *obj, struct opSet *msg)
+{
+    obj = (Object *)DoSuperMethodA(cl, obj, (Msg)msg);
+    if (obj)
+    {
+        struct LedData *data = INST_DATA(cl, obj);
+        data->font = (struct TextFont *)GetTagData(MUIA_Font, (IPTR)led_font, msg->ops_AttrList);
+        data->black_pen = -1;
+        data->red_pen   = -1;
+        data->pens_allocated = FALSE;
+        snprintf(data->text, sizeof(data->text), "00000.00 HZ");
+    }
+    return (ULONG)(IPTR)obj;
+}
+
+static ULONG Led_Setup(struct IClass *cl, Object *obj, struct MUIP_Setup *msg)
+{
+    struct LedData *data = INST_DATA(cl, obj);
+
+    if (!DoSuperMethodA(cl, obj, (Msg)msg))
+        return FALSE;
+
+    /* Obtain dedicated pure-black background pen and bright red LED text pen */
+    struct MUI_PenSpec black_spec;
+    struct MUI_PenSpec red_spec;
+
+    strcpy(black_spec.buf, "r00000000,00000000,00000000");
+    strcpy(red_spec.buf,   "rFFFFFFFF,18181818,18181818");
+
+    data->black_pen = MUI_ObtainPen(muiRenderInfo(obj), &black_spec, 0);
+    data->red_pen   = MUI_ObtainPen(muiRenderInfo(obj), &red_spec, 0);
+    data->pens_allocated = TRUE;
+
+    return TRUE;
+}
+
+static ULONG Led_Cleanup(struct IClass *cl, Object *obj, struct MUIP_Cleanup *msg)
+{
+    struct LedData *data = INST_DATA(cl, obj);
+
+    if (data->pens_allocated)
+    {
+        MUI_ReleasePen(muiRenderInfo(obj), data->red_pen);
+        MUI_ReleasePen(muiRenderInfo(obj), data->black_pen);
+        data->red_pen   = -1;
+        data->black_pen = -1;
+        data->pens_allocated = FALSE;
+    }
+
+    return DoSuperMethodA(cl, obj, (Msg)msg);
+}
+
+static ULONG Led_AskMinMax(struct IClass *cl, Object *obj, struct MUIP_AskMinMax *msg)
+{
+    struct LedData *data = INST_DATA(cl, obj);
+    DoSuperMethodA(cl, obj, (Msg)msg);
+
+    struct RastPort rp;
+    InitRastPort(&rp);
+    if (data->font)
+        SetFont(&rp, data->font);
+
+    /* Measure exact width of "00000.00 HZ" + horizontal margin */
+    WORD text_w = TextLength(&rp, (CONST_STRPTR)"00000.00 HZ", 11) + 16;
+    WORD text_h = (data->font ? data->font->tf_YSize : 16) + 8;
+
+    msg->MinMaxInfo->MinWidth  += text_w;
+    msg->MinMaxInfo->MinHeight += text_h;
+    msg->MinMaxInfo->DefWidth  += text_w;
+    msg->MinMaxInfo->DefHeight += text_h;
+    msg->MinMaxInfo->MaxWidth  += MUI_MAXMAX;
+    msg->MinMaxInfo->MaxHeight += text_h;
+
+    return 0;
+}
+
+static ULONG Led_SetText(struct IClass *cl, Object *obj, struct MUIP_Led_SetText *msg)
+{
+    struct LedData *data = INST_DATA(cl, obj);
+    if (msg->text && strcmp(data->text, (const char *)msg->text) != 0)
+    {
+        snprintf(data->text, sizeof(data->text), "%s", (const char *)msg->text);
+        MUI_Redraw(obj, MADF_DRAWUPDATE);
+    }
+    return 0;
+}
+
+static ULONG Led_Draw(struct IClass *cl, Object *obj, struct MUIP_Draw *msg)
+{
+    struct LedData *data = INST_DATA(cl, obj);
+
+    DoSuperMethodA(cl, obj, (Msg)msg);
+
+    if (msg->flags & (MADF_DRAWOBJECT | MADF_DRAWUPDATE))
+    {
+        struct RastPort *rp = _rp(obj);
+        WORD left   = _mleft(obj);
+        WORD top    = _mtop(obj);
+        WORD width  = _mwidth(obj);
+        WORD height = _mheight(obj);
+        WORD right  = left + width - 1;
+        WORD bottom = top + height - 1;
+
+        ULONG bg_pen = data->pens_allocated ? MUIPEN(data->black_pen) : _pens(obj)[MPEN_SHADOW];
+        ULONG fg_pen = data->pens_allocated ? MUIPEN(data->red_pen)   : _pens(obj)[MPEN_SHINE];
+
+        SetAPen(rp, bg_pen);
+        RectFill(rp, left, top, right, bottom);
+
+        if (data->font)
+            SetFont(rp, data->font);
+
+        ULONG len = strlen(data->text);
+        WORD tw = TextLength(rp, (CONST_STRPTR)data->text, len);
+        WORD tx = left + (width - tw) / 2;
+        WORD ty = top + ((height - rp->TxHeight) / 2) + rp->TxBaseline;
+
+        SetAPen(rp, fg_pen);
+        SetDrMd(rp, JAM1);
+        Move(rp, tx, ty);
+        Text(rp, (CONST_STRPTR)data->text, len);
+    }
+
+    return 0;
+}
+
+BOOPSI_DISPATCHER(IPTR, Led_Dispatcher, cl, obj, msg)
+{
+    switch (msg->MethodID)
+    {
+        case OM_NEW:           return Led_New(cl, obj, (struct opSet *)msg);
+        case MUIM_Setup:       return Led_Setup(cl, obj, (struct MUIP_Setup *)msg);
+        case MUIM_Cleanup:     return Led_Cleanup(cl, obj, (struct MUIP_Cleanup *)msg);
+        case MUIM_AskMinMax:   return Led_AskMinMax(cl, obj, (struct MUIP_AskMinMax *)msg);
+        case MUIM_Draw:        return Led_Draw(cl, obj, (struct MUIP_Draw *)msg);
+        case MUIM_Led_SetText: return Led_SetText(cl, obj, (struct MUIP_Led_SetText *)msg);
+        default:               return DoSuperMethodA(cl, obj, msg);
     }
 }
 BOOPSI_DISPATCHER_END
@@ -607,6 +776,119 @@ void ProcessWaveform(const WORD *src, ULONG src_total, WORD *dst, ULONG vis_coun
     }
 }
 
+/* =========================================================================
+   Measurements
+   ========================================================================= */
+
+static ULONG IntegerSqrt64(uint64_t n)
+{
+    uint64_t root = 0;
+    uint64_t bit = (uint64_t)1 << 62;
+
+    while (bit > n)
+        bit >>= 2;
+
+    while (bit != 0)
+    {
+        if (n >= root + bit)
+        {
+            n -= root + bit;
+            root = (root >> 1) + bit;
+        }
+        else
+        {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (ULONG)root;
+}
+
+void UpdateMeasurements(const WORD *raw_src, ULONG count, ULONG sample_rate)
+{
+    char buf_freq[32], buf_vpp[48], buf_rms[48];
+    char fmt_vpp[48], fmt_rms[48];
+
+    if (!raw_src || count < 2 || !txt_meas_freq)
+        return;
+
+    LONG min_val = 32767;
+    LONG max_val = -32768;
+    uint64_t sum_sq = 0;
+
+    for (ULONG i = 0; i < count; i++)
+    {
+        LONG s = raw_src[i];
+        if (s < min_val) min_val = s;
+        if (s > max_val) max_val = s;
+        sum_sq += (uint64_t)(s * s);
+    }
+
+    /* 1. Peak-to-peak amplitude (Vpp %) */
+    LONG vpp = max_val - min_val;
+    ULONG vpp_pct = (ULONG)((vpp * 100L) / 65535L);
+    snprintf(fmt_vpp, sizeof(fmt_vpp), "\033c%s", (const char *)_(MSG_MEAS_VPP));
+    snprintf(buf_vpp, sizeof(buf_vpp), fmt_vpp, (unsigned long)vpp_pct);
+
+    /* 2. Root Mean Square (RMS %) */
+    ULONG rms_raw = IntegerSqrt64(sum_sq / count);
+    ULONG rms_pct = (rms_raw * 100UL) / 32768UL;
+    snprintf(fmt_rms, sizeof(fmt_rms), "\033c%s", (const char *)_(MSG_MEAS_RMS));
+    snprintf(buf_rms, sizeof(buf_rms), fmt_rms, (unsigned long)rms_pct);
+
+    /* 3. Frequency estimation via zero-crossings with hysteresis */
+    LONG mid = (max_val + min_val) / 2;
+    LONG hyst = vpp / 8;
+
+    if (vpp < 800 || hyst < 100)
+    {
+        snprintf(buf_freq, sizeof(buf_freq), "00000.00 HZ");
+    }
+    else
+    {
+        BOOL armed = (raw_src[0] < (mid - hyst));
+        ULONG crossings = 0;
+        ULONG first_idx = 0;
+        ULONG last_idx = 0;
+
+        for (ULONG i = 1; i < count; i++)
+        {
+            if (!armed)
+            {
+                if (raw_src[i] < (mid - hyst))
+                    armed = TRUE;
+            }
+            else if (raw_src[i] >= mid)
+            {
+                if (crossings == 0)
+                    first_idx = i;
+                last_idx = i;
+                crossings++;
+                armed = FALSE;
+            }
+        }
+
+        if (crossings >= 2 && last_idx > first_idx)
+        {
+            ULONG span = last_idx - first_idx;
+            ULONG periods = crossings - 1;
+            ULONG freq_x100 = (ULONG)(((uint64_t)sample_rate * periods * 100ULL) / span);
+            ULONG whole = freq_x100 / 100UL;
+            ULONG frac  = freq_x100 % 100UL;
+            snprintf(buf_freq, sizeof(buf_freq), "%05lu.%02lu HZ",
+                (unsigned long)whole, (unsigned long)frac);
+        }
+        else
+        {
+            snprintf(buf_freq, sizeof(buf_freq), "00000.00 HZ");
+        }
+    }
+
+    DoMethod(txt_meas_freq, MUIM_Led_SetText, (IPTR)buf_freq);
+    set(txt_meas_vpp,  MUIA_Text_Contents, (IPTR)buf_vpp);
+    set(txt_meas_rms,  MUIA_Text_Contents, (IPTR)buf_rms);
+}
+
 void RefreshScopeDisplay(void)
 {
     const WORD *src_ptr;
@@ -633,6 +915,9 @@ void RefreshScopeDisplay(void)
 
     if (!EnsureDisplayBuffer(vis))
         return;
+
+    ULONG freq = (current_sample_freq > 0) ? current_sample_freq : DEFAULT_FREQ;
+    UpdateMeasurements(src_ptr, vis, freq);
 
     ProcessWaveform(src_ptr, src_len, display_buf, vis);
     DoMethod(scope_obj, MUIM_Scope_UpdateData,
@@ -706,6 +991,8 @@ void UpdateLabels(void)
 int main(void)
 {
     struct MUI_CustomClass *mcc_scope = NULL;
+    struct MUI_CustomClass *mcc_led   = NULL;
+
     Locale_Initialize();
 
     MUIMasterBase = (struct Library *)OpenLibrary("muimaster.library", 0);
@@ -713,6 +1000,13 @@ int main(void)
     IntuitionBase = (struct IntuitionBase *)OpenLibrary("intuition.library", 0);
     AslBase       = OpenLibrary("asl.library", 0);
     DataTypesBase = OpenLibrary("datatypes.library", 0);
+    DiskfontBase  = OpenLibrary("diskfont.library", 0);
+
+    if (DiskfontBase)
+    {
+        struct TextAttr ta_led = { (STRPTR)"D-Display_Red.font", 24, FS_NORMAL, FPF_DISKFONT };
+        led_font = OpenDiskFont(&ta_led);
+    }
 
     if (!MUIMasterBase || !GfxBase || !IntuitionBase)
         goto cleanup_libs;
@@ -721,6 +1015,10 @@ int main(void)
 
     mcc_scope = MUI_CreateCustomClass(NULL, MUIC_Area, NULL, sizeof(struct ScopeData), Scope_Dispatcher);
     if (!mcc_scope)
+        goto cleanup_libs;
+
+    mcc_led = MUI_CreateCustomClass(NULL, MUIC_Area, NULL, sizeof(struct LedData), Led_Dispatcher);
+    if (!mcc_led)
         goto cleanup_libs;
 
     scope_obj = NewObject(mcc_scope->mcc_Class, NULL,
@@ -739,10 +1037,29 @@ int main(void)
             MUIA_Window_Title, (IPTR) "Scope",
             MUIA_Window_ID, MAKE_ID('S', 'C', 'O', 'P'),
             WindowContents, (IPTR)(HGroup,
-                /* Oscilloscope Display Frame */
+                /* Oscilloscope Display Frame + Measurement Bar */
                 Child, (IPTR)(VGroup,
                     GroupFrame,
                     Child, (IPTR)scope_obj,
+                    /* Row 1: 8-digit LED Frequency Counter */
+                    Child, (IPTR)(txt_meas_freq = NewObject(mcc_led->mcc_Class, NULL,
+                        TextFrame,
+                        MUIA_Font, (IPTR)led_font,
+                        TAG_DONE)),
+                    /* Row 2: Vpp and RMS */
+                    Child, (IPTR)(HGroup,
+                        MUIA_Weight, 0,
+                        Child, (IPTR)(txt_meas_vpp = TextObject,
+                            TextFrame,
+                            MUIA_Background, MUII_TextBack,
+                            MUIA_Text_Contents, (IPTR)"\033cVpp: 0%",
+                        End),
+                        Child, (IPTR)(txt_meas_rms = TextObject,
+                            TextFrame,
+                            MUIA_Background, MUII_TextBack,
+                            MUIA_Text_Contents, (IPTR)"\033cRMS: 0%",
+                        End),
+                    End),
                 End),
 
                 /* Right Sidebar: Settings + Controls */
