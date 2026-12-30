@@ -1,0 +1,64 @@
+## version $VER: Scope.catalog 1.0 (30.12.2026)
+## language français
+## codeset 0
+;
+MSG_APP_DESCRIPTION
+Un oscilloscope logiciel
+;
+MSG_GRP_SETTINGS
+Réglages
+;
+MSG_LBL_GAIN
+Gain : %ld.%ldx
+;
+MSG_LBL_TIMEBASE
+Base : %lu.%lu ms
+;
+MSG_LBL_TRIG_OFF
+Seuil : Arrêt
+;
+MSG_LBL_TRIG_VAL
+Seuil : +%ld%%
+;
+MSG_LBL_YPOS
+Pos Y : %+ld%%
+;
+MSG_GRP_CONTROLS
+Contrôles
+;
+MSG_BTN_HOLD
+Maintien / Pause
+;
+MSG_BTN_OPEN
+Ouvrir...
+;
+MSG_BTN_PLAY
+Lecture
+;
+MSG_STATE_LIVE
+État : \033bDirect\033n
+;
+MSG_STATE_PAUSED
+État : \033bPause\033n
+;
+MSG_STATE_YIELDED
+État : En retrait
+;
+MSG_STATE_BUSY
+État : \033bAHI occupé\033n
+;
+MSG_STATE_MODE
+Mode : \033b%s\033n
+;
+MSG_STATE_ERR
+Err : %s
+;
+MSG_ASL_TITLE
+Choisir un fichier audio
+;
+MSG_MEAS_VPP
+CàC : %lu%%
+;
+MSG_MEAS_RMS
+Eff : %lu%%
+;

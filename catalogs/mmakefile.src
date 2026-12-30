@@ -1,0 +1,9 @@
+# Copyright (C) 2003, The AROS Development Team. All rights reserved.
+
+include $(SRCDIR)/config/aros.cfg
+
+CATALOGS := french
+
+%build_catalogs mmake=contrib-sci-scope-catalogs \
+    catalogs=$(CATALOGS) \
+    name=Scope subdir=Scope

@@ -1,0 +1,62 @@
+; $VER: Scope.cd 1.0 (30.12.2026)
+;
+MSG_APP_DESCRIPTION (0//)
+A Scope Toy
+;
+MSG_GRP_SETTINGS (1//)
+Settings
+;
+MSG_LBL_GAIN (2//)
+Gain: %ld.%ldx
+;
+MSG_LBL_TIMEBASE (3//)
+Base: %lu.%lu ms
+;
+MSG_LBL_TRIG_OFF (4//)
+Trig: Off
+;
+MSG_LBL_TRIG_VAL (5//)
+Trig: +%ld%%
+;
+MSG_LBL_YPOS (6//)
+Pos Y: %+ld%%
+;
+MSG_GRP_CONTROLS (7//)
+Controls
+;
+MSG_BTN_HOLD (8//)
+Hold / Pause
+;
+MSG_BTN_OPEN (9//)
+Open...
+;
+MSG_BTN_PLAY (10//)
+Play
+;
+MSG_STATE_LIVE (11//)
+State: \033bLive\033n
+;
+MSG_STATE_PAUSED (12//)
+State: \033bPaused\033n
+;
+MSG_STATE_YIELDED (13//)
+State: Yielded
+;
+MSG_STATE_BUSY (14//)
+State: \033bAHI Busy\033n
+;
+MSG_STATE_MODE (15//)
+Mode: \033b%s\033n
+;
+MSG_STATE_ERR (16//)
+Err: %s
+;
+MSG_ASL_TITLE (17//)
+Select Audio File
+;
+MSG_MEAS_VPP (18//)
+Vpp: %lu%%
+;
+MSG_MEAS_RMS (19//)
+RMS: %lu%%
+;
