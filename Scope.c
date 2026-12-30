@@ -59,7 +59,7 @@ static Object *knob_gain, *txt_gain;
 static Object *knob_time, *txt_time;
 static Object *knob_trig, *txt_trig;
 static Object *knob_ypos, *txt_ypos;
-static Object *btn_hold, *btn_open, *txt_status;
+static Object *btn_hold, *btn_open, *btn_play, *txt_status;
 static Object *txt_meas_freq, *txt_meas_vpp, *txt_meas_rms;
 
 #define CAPTURE_SAMPLES 4096
@@ -75,17 +75,20 @@ static Object *txt_meas_freq, *txt_meas_vpp, *txt_meas_rms;
 #define ID_WIN_ACTIVE   6
 #define ID_WIN_INACTIVE 7
 #define ID_OPEN_FILE    8
+#define ID_PLAY_FILE    9
 
 /* Ring buffer for lock-free transfer from AHI RecordHook to Main Task */
 static WORD ring_buf[CAPTURE_SAMPLES * 2];
 static volatile ULONG ring_write_pos = 0;
 
-/* Active sample source buffer (points either to frozen_buf or loaded file buffer) */
+/* Active sample source buffer */
 static WORD frozen_buf[CAPTURE_SAMPLES];
 static WORD *file_buf = NULL;
 static ULONG file_samples_count = 0;
 static ULONG current_sample_freq = DEFAULT_FREQ;
 static char loaded_format_name[24] = "Sound";
+static Object *sound_dto = NULL;
+static struct FileRequester *asl_freq = NULL;
 
 static WORD *display_buf = NULL;
 static ULONG display_buf_cap = 0;
@@ -100,6 +103,7 @@ static IPTR is_held = FALSE;         /* Manual Hold/Pause toggle state */
 static BOOL is_yielded = FALSE;      /* True when window is unfocused */
 static BOOL is_ahi_busy = FALSE;     /* True if AHI could not be allocated */
 static BOOL is_file_mode = FALSE;    /* True when displaying a loaded Datatype file */
+static char last_error_msg[48] = "";
 
 /* AHI Device & Library handles */
 static struct MsgPort *AHImp = NULL;
@@ -575,7 +579,7 @@ void CleanupAHI(void)
 }
 
 /* =========================================================================
-   Datatypes Audio File Loader (8SVX, WAV, etc.)
+   Datatypes Audio File Loader & Player (8SVX, WAV, etc.)
    ========================================================================= */
 
 BOOL EnsureDisplayBuffer(ULONG needed)
@@ -594,6 +598,11 @@ BOOL EnsureDisplayBuffer(ULONG needed)
 
 void FreeLoadedFile(void)
 {
+    if (sound_dto)
+    {
+        DisposeDTObject(sound_dto);
+        sound_dto = NULL;
+    }
     if (file_buf)
     {
         free(file_buf);
@@ -601,18 +610,28 @@ void FreeLoadedFile(void)
     }
     file_samples_count = 0;
     is_file_mode = FALSE;
+    if (btn_play)
+        set(btn_play, MUIA_Disabled, TRUE);
 }
 
 BOOL LoadSoundDatatypeFile(const char *filepath)
 {
     Object *dto;
-    BYTE *sample_ptr = NULL;
-    ULONG sample_len = 0;
-    ULONG sample_freq = DEFAULT_FREQ;
+    APTR sample_ptr = NULL;
+    APTR left_ptr = NULL;
+    IPTR sample_len = 0;
+    IPTR sample_freq = DEFAULT_FREQ;
+    IPTR bits_per_sample = 0;
+    struct VoiceHeader *vhdr = NULL;
     struct DataType *dtn = NULL;
 
+    last_error_msg[0] = '\0';
+
     if (!DataTypesBase)
+    {
+        snprintf(last_error_msg, sizeof(last_error_msg), "No datatypes.lib");
         return FALSE;
+    }
 
     dto = NewDTObject((APTR)filepath,
         DTA_SourceType, DTST_FILE,
@@ -620,35 +639,63 @@ BOOL LoadSoundDatatypeFile(const char *filepath)
         TAG_DONE);
 
     if (!dto)
+    {
+        snprintf(last_error_msg, sizeof(last_error_msg), "DT Open Failed");
         return FALSE;
+    }
 
     GetDTAttrs(dto,
         DTA_DataType,      (IPTR)&dtn,
+        SDTA_VoiceHeader,  (IPTR)&vhdr,
         SDTA_Sample,       (IPTR)&sample_ptr,
+#ifdef SDTA_LeftSample
+        SDTA_LeftSample,   (IPTR)&left_ptr,
+#endif
         SDTA_SampleLength, (IPTR)&sample_len,
         SDTA_SamplesPerSec,(IPTR)&sample_freq,
+#ifdef SDTA_BitsPerSample
+        SDTA_BitsPerSample,(IPTR)&bits_per_sample,
+#endif
         TAG_DONE);
 
-    if (!sample_ptr || sample_len == 0)
+    /* Prefer SDTA_LeftSample (used by AROS wav.datatype), fallback to SDTA_Sample (8svx.datatype) */
+    APTR active_ptr = left_ptr ? left_ptr : sample_ptr;
+
+    if (!active_ptr || sample_len == 0)
     {
+        snprintf(last_error_msg, sizeof(last_error_msg), "Empty/Not Sound");
         DisposeDTObject(dto);
         return FALSE;
     }
 
-    WORD *new_samples = (WORD *)malloc(sample_len * sizeof(WORD));
+    if (vhdr && vhdr->vh_SamplesPerSec > 0)
+        sample_freq = vhdr->vh_SamplesPerSec;
+
+    if (bits_per_sample == 0)
+        bits_per_sample = left_ptr ? 16 : 8;
+
+    WORD *new_samples = (WORD *)malloc((ULONG)sample_len * sizeof(WORD));
     if (!new_samples)
     {
+        snprintf(last_error_msg, sizeof(last_error_msg), "Out of Memory");
         DisposeDTObject(dto);
         return FALSE;
     }
 
-    /* Convert 8-bit signed Datatype PCM (8SVX / WAV 8-bit) to 16-bit WORD */
-    for (ULONG i = 0; i < sample_len; i++)
+    if (bits_per_sample == 16)
     {
-        new_samples[i] = (WORD)((WORD)sample_ptr[i] << 8);
+        const WORD *src16 = (const WORD *)active_ptr;
+        memcpy(new_samples, src16, (ULONG)sample_len * sizeof(WORD));
+    }
+    else
+    {
+        const BYTE *src8 = (const BYTE *)active_ptr;
+        for (ULONG i = 0; i < (ULONG)sample_len; i++)
+        {
+            new_samples[i] = (WORD)((WORD)src8[i] << 8);
+        }
     }
 
-    /* Extract datatype format name (e.g. "8SVX", "WAV") */
     if (dtn && dtn->dtn_Header && dtn->dtn_Header->dth_Name)
     {
         snprintf(loaded_format_name, sizeof(loaded_format_name), "%s", dtn->dtn_Header->dth_Name);
@@ -658,16 +705,17 @@ BOOL LoadSoundDatatypeFile(const char *filepath)
         snprintf(loaded_format_name, sizeof(loaded_format_name), "Sound");
     }
 
-    DisposeDTObject(dto);
-
     FreeLoadedFile();
+    sound_dto = dto;
     file_buf = new_samples;
-    file_samples_count = sample_len;
-    current_sample_freq = (sample_freq > 0) ? sample_freq : DEFAULT_FREQ;
+    file_samples_count = (ULONG)sample_len;
+    current_sample_freq = (sample_freq > 0) ? (ULONG)sample_freq : DEFAULT_FREQ;
     is_file_mode = TRUE;
     has_data = TRUE;
 
-    /* Adjust timebase knob bounds to match loaded sample length */
+    if (btn_play)
+        set(btn_play, MUIA_Disabled, FALSE);
+
     ULONG max_vis = (file_samples_count > MIN_VISIBLE) ? file_samples_count : MIN_VISIBLE;
     if (max_vis > 65536UL) max_vis = 65536UL;
 
@@ -684,46 +732,61 @@ BOOL LoadSoundDatatypeFile(const char *filepath)
 
 void OpenFileWithASL(void)
 {
-    struct FileRequester *freq;
-
     if (!AslBase)
         return;
 
     /* Pause AHI capture while ASL file requester is open */
     StopAudioCapture();
 
-    freq = (struct FileRequester *)MUI_AllocAslRequestTags(ASL_FileRequest,
-        ASLFR_TitleText,     (IPTR)"Select Audio File (8SVX / WAV)",
-        ASLFR_DoPatterns,    TRUE,
-        ASLFR_InitialPattern,(IPTR)"#?.(8svx|wav|iff|svx|snd)",
-        TAG_DONE);
-
-    if (freq)
+    /* Allocate persistent requester once so it remembers the last directory */
+    if (!asl_freq)
     {
-        if (MUI_AslRequestTags(freq, TAG_DONE))
+        asl_freq = (struct FileRequester *)MUI_AllocAslRequestTags(ASL_FileRequest,
+            ASLFR_TitleText, (IPTR)_(MSG_ASL_TITLE),
+            TAG_DONE);
+    }
+
+    if (asl_freq)
+    {
+        if (MUI_AslRequestTags(asl_freq, TAG_DONE))
         {
             char fullpath[512];
-            strncpy(fullpath, freq->fr_Drawer, sizeof(fullpath) - 1);
+            strncpy(fullpath, asl_freq->fr_Drawer, sizeof(fullpath) - 1);
             fullpath[sizeof(fullpath) - 1] = '\0';
 
-            if (AddPart(fullpath, freq->fr_File, sizeof(fullpath)))
+            if (AddPart(fullpath, asl_freq->fr_File, sizeof(fullpath)))
             {
                 if (LoadSoundDatatypeFile(fullpath))
                 {
-                    /* Engage Hold button to indicate static file inspection */
                     set(btn_hold, MUIA_Selected, TRUE);
                     is_held = TRUE;
                 }
             }
         }
-        MUI_FreeAslRequest(freq);
     }
 
-    /* If no file was loaded and not paused, resume live AHI capture */
     if (!is_file_mode && !is_held && !is_yielded)
     {
         StartAudioCapture();
     }
+}
+
+void PlayLoadedFile(void)
+{
+    if (!sound_dto || !DataTypesBase)
+        return;
+
+    /* Ensure AHI capture is stopped so sound.datatype has uncontended access */
+    StopAudioCapture();
+
+    struct dtTrigger dtt;
+    memset(&dtt, 0, sizeof(dtt));
+    dtt.MethodID     = DTM_TRIGGER;
+    dtt.dtt_GInfo    = NULL;
+    dtt.dtt_Function = STM_PLAY;
+    dtt.dtt_Data     = NULL;
+
+    DoMethodA(sound_dto, (Msg)&dtt);
 }
 
 /* =========================================================================
@@ -1117,18 +1180,21 @@ int main(void)
                         End),
                         Child, (IPTR)VSpace(0),
                     End),
-                    /* Group 2: Controles (Pause, Load File, Status) */
+                    /* Group 2: Controls (Hold, Open, Play, Status) */
                     Child, (IPTR)(VGroup,
                         MUIA_Weight, 0,
-                        GroupFrameT((IPTR)"Controles"),
+                        GroupFrameT((IPTR)_(MSG_GRP_CONTROLS)),
                         Child, (IPTR)(btn_hold = TextObject,
                             ButtonFrame,
                             MUIA_Background, MUII_ButtonBack,
                             MUIA_InputMode, MUIV_InputMode_Toggle,
                             MUIA_Text_PreParse, (IPTR)"\033c",
-                            MUIA_Text_Contents, (IPTR)"Hold / Pause",
+                            MUIA_Text_Contents, (IPTR)_(MSG_BTN_HOLD),
                         End),
-                        Child, (IPTR)(btn_open = SimpleButton((IPTR)"Open File...")),
+                        Child, (IPTR)(HGroup,
+                            Child, (IPTR)(btn_open = SimpleButton((IPTR)_(MSG_BTN_OPEN))),
+                            Child, (IPTR)(btn_play = SimpleButton((IPTR)_(MSG_BTN_PLAY))),
+                        End),
                         Child, (IPTR)(txt_status = TextObject,
                             TextFrame,
                             MUIA_Background, MUII_TextBack,
@@ -1142,6 +1208,8 @@ int main(void)
 
     if (app)
     {
+        set(btn_play, MUIA_Disabled, TRUE);
+
         if (InitAHI())
         {
             ULONG sigs = 0;
@@ -1173,6 +1241,9 @@ int main(void)
 
             DoMethod(btn_open, MUIM_Notify, MUIA_Pressed, FALSE, (IPTR)app,
                 2, MUIM_Application_ReturnID, ID_OPEN_FILE);
+
+            DoMethod(btn_play, MUIM_Notify, MUIA_Pressed, FALSE, (IPTR)app,
+                2, MUIM_Application_ReturnID, ID_PLAY_FILE);
 
             UpdateLabels();
             UpdateStatusLabel();
@@ -1206,6 +1277,7 @@ int main(void)
                 }
                 else if (ret_id == ID_HOLD_TOGGLED)
                 {
+                    last_error_msg[0] = '\0';
                     GetAttr(MUIA_Selected, btn_hold, &is_held);
                     if (is_held)
                     {
@@ -1245,6 +1317,10 @@ int main(void)
                     UpdateLabels();
                     UpdateStatusLabel();
                     RefreshScopeDisplay();
+                }
+                else if (ret_id == ID_PLAY_FILE)
+                {
+                    PlayLoadedFile();
                 }
                 else if (ret_id == ID_WIN_INACTIVE)
                 {
@@ -1290,18 +1366,30 @@ int main(void)
         MUI_DisposeObject(app);
     }
 
+    if (asl_freq)
+    {
+        MUI_FreeAslRequest(asl_freq);
+        asl_freq = NULL;
+    }
+
     FreeLoadedFile();
     if (display_buf)
         free(display_buf);
 
+    if (mcc_led)
+        MUI_DeleteCustomClass(mcc_led);
     if (mcc_scope)
         MUI_DeleteCustomClass(mcc_scope);
 
 cleanup_libs:
+    if (led_font) CloseFont(led_font);
+    if (DiskfontBase) CloseLibrary(DiskfontBase);
     if (DataTypesBase) CloseLibrary(DataTypesBase);
     if (AslBase) CloseLibrary(AslBase);
     if (IntuitionBase) CloseLibrary((struct Library *)IntuitionBase);
     if (GfxBase) CloseLibrary((struct Library *)GfxBase);
     if (MUIMasterBase) CloseLibrary(MUIMasterBase);
+
+    Locale_Deinitialize();
     return 0;
 }
