@@ -5,5 +5,5 @@ include $(SRCDIR)/config/aros.cfg
 CATALOGS := french
 
 %build_catalogs mmake=contrib-sci-scope-catalogs \
-    catalogs=$(CATALOGS) \
+    catalogs=$(CATALOGS) dir=$(AROS_CONTRIB)/Multimedia/Scope/Catalogs \
     name=Scope subdir=Scope
