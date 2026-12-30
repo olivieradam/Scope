@@ -40,7 +40,9 @@
 #include <proto/ahi.h>
 #include <clib/alib_protos.h>
 
-TEXT version[] = "$VER: Scope 1.09 (24.12.2026)";
+#include "locale.h"
+
+TEXT version[] = "$VER: Scope 1.11 (30.12.2026)";
 
 struct Library *MUIMasterBase;
 struct GfxBase *GfxBase;
@@ -640,26 +642,33 @@ void RefreshScopeDisplay(void)
 void UpdateStatusLabel(void)
 {
     static char status_buf[64];
+    char fmt_buf[64];
 
-    if (is_file_mode)
+    if (last_error_msg[0] != '\0')
     {
-        snprintf(status_buf, sizeof(status_buf), "\033cMode: \033b%s\033n", loaded_format_name);
+        snprintf(fmt_buf, sizeof(fmt_buf), "\033c%s", (const char *)_(MSG_STATE_ERR));
+        snprintf(status_buf, sizeof(status_buf), fmt_buf, last_error_msg);
+    }
+    else if (is_file_mode)
+    {
+        snprintf(fmt_buf, sizeof(fmt_buf), "\033c%s", (const char *)_(MSG_STATE_MODE));
+        snprintf(status_buf, sizeof(status_buf), fmt_buf, loaded_format_name);
     }
     else if (is_held)
     {
-        snprintf(status_buf, sizeof(status_buf), "\033cState: \033bPaused\033n");
+        snprintf(status_buf, sizeof(status_buf), "\033c%s", (const char *)_(MSG_STATE_PAUSED));
     }
     else if (is_yielded)
     {
-        snprintf(status_buf, sizeof(status_buf), "\033cState: Yielded");
+        snprintf(status_buf, sizeof(status_buf), "\033c%s", (const char *)_(MSG_STATE_YIELDED));
     }
     else if (is_ahi_busy || !actrl)
     {
-        snprintf(status_buf, sizeof(status_buf), "\033cState: \033bAHI Busy\033n");
+        snprintf(status_buf, sizeof(status_buf), "\033c%s", (const char *)_(MSG_STATE_BUSY));
     }
     else
     {
-        snprintf(status_buf, sizeof(status_buf), "\033cState: \033bLive\033n");
+        snprintf(status_buf, sizeof(status_buf), "\033c%s", (const char *)_(MSG_STATE_LIVE));
     }
 
     if (txt_status)
@@ -672,19 +681,21 @@ void UpdateLabels(void)
     ULONG freq = (current_sample_freq > 0) ? current_sample_freq : DEFAULT_FREQ;
     ULONG ms_x10 = ((ULONG)visible_samples * 10000UL) / freq;
 
-    snprintf(buf, sizeof(buf), "Gain: %ld.%ldx", (long)(gain_x10 / 10), (long)(gain_x10 % 10));
+    snprintf(buf, sizeof(buf), (const char *)_(MSG_LBL_GAIN),
+        (long)(gain_x10 / 10), (long)(gain_x10 % 10));
     set(txt_gain, MUIA_Text_Contents, (IPTR)buf);
 
-    snprintf(buf, sizeof(buf), "Base: %lu.%lu ms", (unsigned long)(ms_x10 / 10), (unsigned long)(ms_x10 % 10));
+    snprintf(buf, sizeof(buf), (const char *)_(MSG_LBL_TIMEBASE),
+        (unsigned long)(ms_x10 / 10), (unsigned long)(ms_x10 % 10));
     set(txt_time, MUIA_Text_Contents, (IPTR)buf);
 
     if (trigger_pct == 0)
-        snprintf(buf, sizeof(buf), "Trig: Off");
+        snprintf(buf, sizeof(buf), "%s", (const char *)_(MSG_LBL_TRIG_OFF));
     else
-        snprintf(buf, sizeof(buf), "Trig: +%ld%%", (long)trigger_pct);
+        snprintf(buf, sizeof(buf), (const char *)_(MSG_LBL_TRIG_VAL), (long)trigger_pct);
     set(txt_trig, MUIA_Text_Contents, (IPTR)buf);
 
-    snprintf(buf, sizeof(buf), "Pos Y: %+ld%%", (long)y_offset_pct);
+    snprintf(buf, sizeof(buf), (const char *)_(MSG_LBL_YPOS), (long)y_offset_pct);
     set(txt_ypos, MUIA_Text_Contents, (IPTR)buf);
 }
 
@@ -695,6 +706,7 @@ void UpdateLabels(void)
 int main(void)
 {
     struct MUI_CustomClass *mcc_scope = NULL;
+    Locale_Initialize();
 
     MUIMasterBase = (struct Library *)OpenLibrary("muimaster.library", 0);
     GfxBase       = (struct GfxBase *)OpenLibrary("graphics.library", 0);
@@ -720,7 +732,7 @@ int main(void)
         MUIA_Application_Version, (IPTR) version,
         MUIA_Application_Copyright, (IPTR) "2026 The AROS Dev Team",
         MUIA_Application_Author, (IPTR) "Adam",
-        MUIA_Application_Description, (IPTR) "A Scope Toy",
+        MUIA_Application_Description, (IPTR) _(MSG_APP_DESCRIPTION),
         MUIA_Application_Base, (IPTR) "SCOPE",
         MUIA_Window_Activate, TRUE,
         SubWindow, (IPTR)(wnd = WindowObject,
@@ -732,12 +744,13 @@ int main(void)
                     GroupFrame,
                     Child, (IPTR)scope_obj,
                 End),
-                /* Right Sidebar: Reglages + Controles */
+
+                /* Right Sidebar: Settings + Controls */
                 Child, (IPTR)(VGroup,
                     MUIA_Weight, 0,
-                    /* Group 1: Reglages (2x2 Knobs) */
+                    /* Group 1: Settings (2x2 Knobs) */
                     Child, (IPTR)(VGroup,
-                        GroupFrameT((IPTR)"Reglages"),
+                        GroupFrameT((IPTR)_(MSG_GRP_SETTINGS)),
                         Child, (IPTR)VSpace(0),
                         Child, (IPTR)(ColGroup(2),
                             Child, (IPTR)(VGroup,
