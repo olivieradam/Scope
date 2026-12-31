@@ -48,7 +48,7 @@
 
 #include "locale.h"
 
-TEXT version[] = "$VER: Scope 1.12 (31.12.2026)";
+TEXT version[] = "$VER: Scope 1.13 (31.12.2026)";
 
 struct Library *MUIMasterBase;
 struct GfxBase *GfxBase;
@@ -58,7 +58,7 @@ struct Library *AslBase;
 struct Library *DataTypesBase;
 struct Library *DiskfontBase = NULL;
 
-static Object *app, *wnd, *scope_obj;
+static Object *app, *wnd, *scope_obj, *scroll_horiz;
 static Object *knob_gain, *txt_gain;
 static Object *knob_time, *txt_time;
 static Object *knob_trig, *txt_trig;
@@ -71,18 +71,19 @@ static Object *txt_meas_freq, *txt_meas_vpp, *txt_meas_rms;
 #define MIN_VISIBLE     128
 #define DEFAULT_FREQ    44100
 
-#define ID_GAIN_CHANGED 1
-#define ID_TIME_CHANGED 2
-#define ID_TRIG_CHANGED 3
-#define ID_YPOS_CHANGED 4
-#define ID_HOLD_TOGGLED 5
-#define ID_WIN_ACTIVE   6
-#define ID_WIN_INACTIVE 7
-#define ID_OPEN_FILE    8
-#define ID_PLAY_FILE    9
-#define ID_SPACE_KEY    10
-#define ID_MENU_ABOUT   11
-#define ID_MENU_ICONIFY 12
+#define ID_GAIN_CHANGED   1
+#define ID_TIME_CHANGED   2
+#define ID_TRIG_CHANGED   3
+#define ID_YPOS_CHANGED   4
+#define ID_HOLD_TOGGLED   5
+#define ID_WIN_ACTIVE     6
+#define ID_WIN_INACTIVE   7
+#define ID_OPEN_FILE      8
+#define ID_PLAY_FILE      9
+#define ID_SPACE_KEY      10
+#define ID_MENU_ABOUT     11
+#define ID_MENU_ICONIFY   12
+#define ID_SCROLL_CHANGED 13
 
 /* Ring buffer for lock-free transfer from AHI RecordHook to Main Task */
 static WORD ring_buf[CAPTURE_SAMPLES * 2];
@@ -106,6 +107,7 @@ static IPTR gain_x10 = 10;           /* 10 = 1.0x ... 100 = 10.0x */
 static IPTR visible_samples = 1024;  /* Displayed sample window */
 static IPTR trigger_pct = 5;         /* Trigger threshold % (0 to 90%) */
 static IPTR y_offset_pct = 0;        /* Vertical offset % (-50 to +50%) */
+static IPTR scroll_offset = 0;       /* Horizontal sample offset in file mode */
 static IPTR is_held = FALSE;         /* Manual Hold/Pause toggle state */
 static BOOL is_yielded = FALSE;      /* True when window is unfocused */
 static BOOL is_ahi_busy = FALSE;     /* True if AHI could not be allocated */
@@ -540,8 +542,38 @@ void CleanupAHI(void)
 }
 
 /* =========================================================================
-   Datatypes Audio File Loader & Player (8SVX, WAV, etc.)
+   Scrollbar & Datatypes Audio File Loader / Player (8SVX, WAV, etc.)
    ========================================================================= */
+
+void UpdateScrollbar(void)
+{
+    if (!scroll_horiz)
+        return;
+
+    if (is_file_mode && file_samples_count > (ULONG)visible_samples)
+    {
+        ULONG max_first = file_samples_count - (ULONG)visible_samples;
+        if ((ULONG)scroll_offset > max_first)
+            scroll_offset = max_first;
+
+        SetAttrs(scroll_horiz,
+            MUIA_Disabled,     FALSE,
+            MUIA_Prop_Entries, (IPTR)file_samples_count,
+            MUIA_Prop_Visible, (IPTR)visible_samples,
+            MUIA_Prop_First,   (IPTR)scroll_offset,
+            TAG_DONE);
+    }
+    else
+    {
+        scroll_offset = 0;
+        SetAttrs(scroll_horiz,
+            MUIA_Disabled,     TRUE,
+            MUIA_Prop_Entries, (IPTR)CAPTURE_SAMPLES,
+            MUIA_Prop_Visible, (IPTR)visible_samples,
+            MUIA_Prop_First,   0,
+            TAG_DONE);
+    }
+}
 
 BOOL EnsureDisplayBuffer(ULONG needed)
 {
@@ -570,9 +602,11 @@ void FreeLoadedFile(void)
         file_buf = NULL;
     }
     file_samples_count = 0;
+    scroll_offset = 0;
     is_file_mode = FALSE;
     if (btn_play)
         set(btn_play, MUIA_Disabled, TRUE);
+    UpdateScrollbar();
 }
 
 BOOL LoadSoundDatatypeFile(const char *filepath)
@@ -670,6 +704,7 @@ BOOL LoadSoundDatatypeFile(const char *filepath)
     file_buf = new_samples;
     file_samples_count = (ULONG)sample_len;
     current_sample_freq = (sample_freq > 0) ? (ULONG)sample_freq : DEFAULT_FREQ;
+    scroll_offset = 0;
     is_file_mode = TRUE;
     has_data = TRUE;
 
@@ -687,6 +722,7 @@ BOOL LoadSoundDatatypeFile(const char *filepath)
         MUIA_Numeric_Value, (IPTR)visible_samples,
         TAG_DONE);
 
+    UpdateScrollbar();
     return TRUE;
 }
 
@@ -762,20 +798,23 @@ void CopyLatestFromRing(WORD *dst, ULONG count)
     }
 }
 
-void ProcessWaveform(const WORD *src, ULONG src_total, WORD *dst, ULONG vis_count)
+void ProcessWaveform(const WORD *src, ULONG src_total, ULONG base_offset, WORD *dst, ULONG vis_count)
 {
-    ULONG start_idx = 0;
+    if (base_offset >= src_total)
+        base_offset = 0;
 
-    if (vis_count > src_total)
-        vis_count = src_total;
+    if (vis_count > (src_total - base_offset))
+        vis_count = src_total - base_offset;
 
+    ULONG start_idx = base_offset;
     ULONG max_search = src_total - vis_count;
 
     LONG threshold = ((LONG)trigger_pct * 32767L) / 100L;
     if (gain_x10 > 0)
         threshold = (threshold * 10L) / (LONG)gain_x10;
 
-    if (trigger_pct > 0 && max_search > 1)
+    /* Apply trigger search only when at start of buffer (base_offset == 0) */
+    if (trigger_pct > 0 && base_offset == 0 && max_search > 1)
     {
         for (ULONG i = 1; i < max_search; i++)
         {
@@ -914,6 +953,7 @@ void RefreshScopeDisplay(void)
     const WORD *src_ptr;
     ULONG src_len;
     ULONG vis;
+    ULONG offset;
 
     if (!has_data || !scope_obj)
         return;
@@ -929,17 +969,21 @@ void RefreshScopeDisplay(void)
         src_len = CAPTURE_SAMPLES;
     }
 
+    offset = (is_file_mode) ? (ULONG)scroll_offset : 0;
+    if (offset >= src_len)
+        offset = 0;
+
     vis = (ULONG)visible_samples;
-    if (vis > src_len)
-        vis = src_len;
+    if (vis > (src_len - offset))
+        vis = src_len - offset;
 
     if (!EnsureDisplayBuffer(vis))
         return;
 
     ULONG freq = (current_sample_freq > 0) ? current_sample_freq : DEFAULT_FREQ;
-    UpdateMeasurements(src_ptr, vis, freq);
+    UpdateMeasurements(&src_ptr[offset], vis, freq);
 
-    ProcessWaveform(src_ptr, src_len, display_buf, vis);
+    ProcessWaveform(src_ptr, src_len, offset, display_buf, vis);
     DoMethod(scope_obj, MUIM_Scope_UpdateData,
         (IPTR)display_buf, vis, (LONG)trigger_pct, (LONG)y_offset_pct);
 }
@@ -1080,10 +1124,18 @@ int main(int argc, char **argv)
             MUIA_Window_Title, (IPTR) "Scope",
             MUIA_Window_ID, MAKE_ID('S', 'C', 'O', 'P'),
             WindowContents, (IPTR)(HGroup,
-                /* Oscilloscope Display Frame + Measurement Bar */
+                /* Oscilloscope Display Frame + Horizontal Scrollbar + Measurement Bar */
                 Child, (IPTR)(VGroup,
                     GroupFrame,
                     Child, (IPTR)scope_obj,
+                    Child, (IPTR)(scroll_horiz = PropObject,
+                        PropFrame,
+                        MUIA_Prop_Horiz,   TRUE,
+                        MUIA_Prop_Entries, CAPTURE_SAMPLES,
+                        MUIA_Prop_Visible, 1024,
+                        MUIA_Prop_First,   0,
+                        MUIA_Disabled,     TRUE,
+                    End),
                     /* Row 1: 8-digit LED Frequency Counter */
                     Child, (IPTR)(txt_meas_freq = NewObject(mcc_led->mcc_Class, NULL,
                         TextFrame,
@@ -1205,9 +1257,11 @@ int main(int argc, char **argv)
             DoMethod(wnd, MUIM_Notify, MUIA_Window_Activate, FALSE, (IPTR)app,
                 2, MUIM_Application_ReturnID, ID_WIN_INACTIVE);
 
-            /* Spacebar toggles Hold / Pause */
             DoMethod(wnd, MUIM_Notify, MUIA_Window_InputEvent, (IPTR)"space", (IPTR)app,
                 2, MUIM_Application_ReturnID, ID_SPACE_KEY);
+
+            DoMethod(scroll_horiz, MUIM_Notify, MUIA_Prop_First, MUIV_EveryTime, (IPTR)app,
+                2, MUIM_Application_ReturnID, ID_SCROLL_CHANGED);
 
             DoMethod(knob_gain, MUIM_Notify, MUIA_Numeric_Value, MUIV_EveryTime, (IPTR)app,
                 2, MUIM_Application_ReturnID, ID_GAIN_CHANGED);
@@ -1246,7 +1300,13 @@ int main(int argc, char **argv)
                 {
                     GetAttr(MUIA_Numeric_Value, knob_time, &visible_samples);
                     UpdateLabels();
+                    UpdateScrollbar();
                     if (is_held || is_yielded || is_ahi_busy || is_file_mode) RefreshScopeDisplay();
+                }
+                else if (ret_id == ID_SCROLL_CHANGED)
+                {
+                    GetAttr(MUIA_Prop_First, scroll_horiz, &scroll_offset);
+                    if (is_file_mode) RefreshScopeDisplay();
                 }
                 else if (ret_id == ID_TRIG_CHANGED)
                 {
@@ -1275,7 +1335,6 @@ int main(int argc, char **argv)
                     }
                     else
                     {
-                        /* Unpausing exits static file mode and returns to live AHI */
                         if (is_file_mode)
                         {
                             FreeLoadedFile();
