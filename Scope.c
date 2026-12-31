@@ -26,6 +26,7 @@
 #include <utility/hooks.h>
 #include <libraries/mui.h>
 #include <libraries/asl.h>
+#include <libraries/gadtools.h>
 #include <datatypes/datatypes.h>
 #include <datatypes/datatypesclass.h>
 #include <datatypes/soundclass.h>
@@ -47,7 +48,7 @@
 
 #include "locale.h"
 
-TEXT version[] = "$VER: Scope 1.11 (30.12.2026)";
+TEXT version[] = "$VER: Scope 1.12 (31.12.2026)";
 
 struct Library *MUIMasterBase;
 struct GfxBase *GfxBase;
@@ -79,6 +80,9 @@ static Object *txt_meas_freq, *txt_meas_vpp, *txt_meas_rms;
 #define ID_WIN_INACTIVE 7
 #define ID_OPEN_FILE    8
 #define ID_PLAY_FILE    9
+#define ID_SPACE_KEY    10
+#define ID_MENU_ABOUT   11
+#define ID_MENU_ICONIFY 12
 
 /* Ring buffer for lock-free transfer from AHI RecordHook to Main Task */
 static WORD ring_buf[CAPTURE_SAMPLES * 2];
@@ -122,7 +126,7 @@ static volatile ULONG samples_since_signal = 0;
 static struct TextFont *led_font = NULL;
 
 /* AppIcon support */
-static struct DiskObject *disko;
+static struct DiskObject *disko = NULL;
 
 /* =========================================================================
    AHI Record Hook (Runs in AHI audio task - DO NOT call MUI/Zune here!)
@@ -325,7 +329,7 @@ BOOPSI_DISPATCHER(IPTR, Scope_Dispatcher, cl, obj, msg)
 BOOPSI_DISPATCHER_END
 
 /* =========================================================================
-   Custom MUI LED Counter Class (Black Background, Red LED Pen & Fixed Width)
+   Custom MUI LED Counter Class (Simple White on Dark LED Font & Fixed Width)
    ========================================================================= */
 
 #define MUIM_Led_SetText (TAG_USER + 2)
@@ -340,9 +344,6 @@ struct LedData
 {
     char text[32];
     struct TextFont *font;
-    LONG black_pen;
-    LONG red_pen;
-    BOOL pens_allocated;
 };
 
 static ULONG Led_New(struct IClass *cl, Object *obj, struct opSet *msg)
@@ -352,49 +353,9 @@ static ULONG Led_New(struct IClass *cl, Object *obj, struct opSet *msg)
     {
         struct LedData *data = INST_DATA(cl, obj);
         data->font = (struct TextFont *)GetTagData(MUIA_Font, (IPTR)led_font, msg->ops_AttrList);
-        data->black_pen = -1;
-        data->red_pen   = -1;
-        data->pens_allocated = FALSE;
         snprintf(data->text, sizeof(data->text), "00000.00 HZ");
     }
     return (ULONG)(IPTR)obj;
-}
-
-static ULONG Led_Setup(struct IClass *cl, Object *obj, struct MUIP_Setup *msg)
-{
-    struct LedData *data = INST_DATA(cl, obj);
-
-    if (!DoSuperMethodA(cl, obj, (Msg)msg))
-        return FALSE;
-
-    /* Obtain dedicated pure-black background pen and bright red LED text pen */
-    struct MUI_PenSpec black_spec;
-    struct MUI_PenSpec red_spec;
-
-    strcpy(black_spec.buf, "r00000000,00000000,00000000");
-    strcpy(red_spec.buf,   "rFFFFFFFF,18181818,18181818");
-
-    data->black_pen = MUI_ObtainPen(muiRenderInfo(obj), &black_spec, 0);
-    data->red_pen   = MUI_ObtainPen(muiRenderInfo(obj), &red_spec, 0);
-    data->pens_allocated = TRUE;
-
-    return TRUE;
-}
-
-static ULONG Led_Cleanup(struct IClass *cl, Object *obj, struct MUIP_Cleanup *msg)
-{
-    struct LedData *data = INST_DATA(cl, obj);
-
-    if (data->pens_allocated)
-    {
-        MUI_ReleasePen(muiRenderInfo(obj), data->red_pen);
-        MUI_ReleasePen(muiRenderInfo(obj), data->black_pen);
-        data->red_pen   = -1;
-        data->black_pen = -1;
-        data->pens_allocated = FALSE;
-    }
-
-    return DoSuperMethodA(cl, obj, (Msg)msg);
 }
 
 static ULONG Led_AskMinMax(struct IClass *cl, Object *obj, struct MUIP_AskMinMax *msg)
@@ -407,7 +368,6 @@ static ULONG Led_AskMinMax(struct IClass *cl, Object *obj, struct MUIP_AskMinMax
     if (data->font)
         SetFont(&rp, data->font);
 
-    /* Measure exact width of "00000.00 HZ" + horizontal margin */
     WORD text_w = TextLength(&rp, (CONST_STRPTR)"00000.00 HZ", 11) + 16;
     WORD text_h = (data->font ? data->font->tf_YSize : 16) + 8;
 
@@ -448,10 +408,7 @@ static ULONG Led_Draw(struct IClass *cl, Object *obj, struct MUIP_Draw *msg)
         WORD right  = left + width - 1;
         WORD bottom = top + height - 1;
 
-        ULONG bg_pen = data->pens_allocated ? MUIPEN(data->black_pen) : _pens(obj)[MPEN_SHADOW];
-        ULONG fg_pen = data->pens_allocated ? MUIPEN(data->red_pen)   : _pens(obj)[MPEN_SHINE];
-
-        SetAPen(rp, bg_pen);
+        SetAPen(rp, _pens(obj)[MPEN_SHADOW]);
         RectFill(rp, left, top, right, bottom);
 
         if (data->font)
@@ -462,7 +419,7 @@ static ULONG Led_Draw(struct IClass *cl, Object *obj, struct MUIP_Draw *msg)
         WORD tx = left + (width - tw) / 2;
         WORD ty = top + ((height - rp->TxHeight) / 2) + rp->TxBaseline;
 
-        SetAPen(rp, fg_pen);
+        SetAPen(rp, _pens(obj)[MPEN_SHINE]);
         SetDrMd(rp, JAM1);
         Move(rp, tx, ty);
         Text(rp, (CONST_STRPTR)data->text, len);
@@ -476,8 +433,6 @@ BOOPSI_DISPATCHER(IPTR, Led_Dispatcher, cl, obj, msg)
     switch (msg->MethodID)
     {
         case OM_NEW:           return Led_New(cl, obj, (struct opSet *)msg);
-        case MUIM_Setup:       return Led_Setup(cl, obj, (struct MUIP_Setup *)msg);
-        case MUIM_Cleanup:     return Led_Cleanup(cl, obj, (struct MUIP_Cleanup *)msg);
         case MUIM_AskMinMax:   return Led_AskMinMax(cl, obj, (struct MUIP_AskMinMax *)msg);
         case MUIM_Draw:        return Led_Draw(cl, obj, (struct MUIP_Draw *)msg);
         case MUIM_Led_SetText: return Led_SetText(cl, obj, (struct MUIP_Led_SetText *)msg);
@@ -664,7 +619,6 @@ BOOL LoadSoundDatatypeFile(const char *filepath)
 #endif
         TAG_DONE);
 
-    /* Prefer SDTA_LeftSample (used by AROS wav.datatype), fallback to SDTA_Sample (8svx.datatype) */
     APTR active_ptr = left_ptr ? left_ptr : sample_ptr;
 
     if (!active_ptr || sample_len == 0)
@@ -741,10 +695,8 @@ void OpenFileWithASL(void)
     if (!AslBase)
         return;
 
-    /* Pause AHI capture while ASL file requester is open */
     StopAudioCapture();
 
-    /* Allocate persistent requester once so it remembers the last directory */
     if (!asl_freq)
     {
         asl_freq = (struct FileRequester *)MUI_AllocAslRequestTags(ASL_FileRequest,
@@ -782,7 +734,6 @@ void PlayLoadedFile(void)
     if (!sound_dto || !DataTypesBase)
         return;
 
-    /* Ensure AHI capture is stopped so sound.datatype has uncontended access */
     StopAudioCapture();
 
     struct dtTrigger dtt;
@@ -1053,8 +1004,6 @@ void UpdateLabels(void)
     set(txt_ypos, MUIA_Text_Contents, (IPTR)buf);
 }
 
-
-
 /* =========================================================================
    Main Program
    ========================================================================= */
@@ -1064,14 +1013,16 @@ int main(int argc, char **argv)
     struct MUI_CustomClass *mcc_scope = NULL;
     struct MUI_CustomClass *mcc_led   = NULL;
 
-    static struct WBStartup *argmsg;
-    static struct WBArg *wb_arg;
-    static STRPTR cxname;
-
-    argmsg = (struct WBStartup *)argv;
-    wb_arg = argmsg->sm_ArgList;
-    cxname = wb_arg->wa_Name;
-    disko = GetDiskObject(cxname);
+    if (argc == 0)
+    {
+        struct WBStartup *argmsg = (struct WBStartup *)argv;
+        if (argmsg && argmsg->sm_ArgList && argmsg->sm_ArgList[0].wa_Name)
+            disko = GetDiskObject(argmsg->sm_ArgList[0].wa_Name);
+    }
+    else
+    {
+        disko = GetDiskObject("PROGDIR:Scope");
+    }
 
     Locale_Initialize();
 
@@ -1105,6 +1056,16 @@ int main(int argc, char **argv)
         MUIA_Frame, MUIV_Frame_Group,
         TAG_DONE);
 
+    struct NewMenu ScopeMenu[] = {
+        { NM_TITLE, (STRPTR)_(MSG_MENU_PROJECT), NULL,       0, 0, NULL },
+        { NM_ITEM,  (STRPTR)_(MSG_MENU_ABOUT),   (STRPTR)"?",0, 0, (APTR)ID_MENU_ABOUT },
+        { NM_ITEM,  NM_BARLABEL,                 NULL,       0, 0, NULL },
+        { NM_ITEM,  (STRPTR)_(MSG_MENU_ICONIFY), (STRPTR)"I",0, 0, (APTR)ID_MENU_ICONIFY },
+        { NM_ITEM,  NM_BARLABEL,                 NULL,       0, 0, NULL },
+        { NM_ITEM,  (STRPTR)_(MSG_MENU_QUIT),    (STRPTR)"Q",0, 0, (APTR)MUIV_Application_ReturnID_Quit },
+        { NM_END,   NULL,                        NULL,       0, 0, NULL }
+    };
+
     app = (Object *)ApplicationObject,
         MUIA_Application_Title, (IPTR) "Scope",
         MUIA_Application_Version, (IPTR) version,
@@ -1113,6 +1074,7 @@ int main(int argc, char **argv)
         MUIA_Application_Description, (IPTR) _(MSG_APP_DESCRIPTION),
         MUIA_Application_Base, (IPTR) "SCOPE",
         MUIA_Application_DiskObject, (IPTR)disko,
+        MUIA_Application_Menustrip, (IPTR)MUI_MakeObject(MUIO_MenustripNM, (IPTR)ScopeMenu, 0),
         MUIA_Window_Activate, TRUE,
         SubWindow, (IPTR)(wnd = WindowObject,
             MUIA_Window_Title, (IPTR) "Scope",
@@ -1206,6 +1168,7 @@ int main(int argc, char **argv)
                             ButtonFrame,
                             MUIA_Background, MUII_ButtonBack,
                             MUIA_InputMode, MUIV_InputMode_Toggle,
+                            MUIA_ControlChar, ' ',
                             MUIA_Text_PreParse, (IPTR)"\033c",
                             MUIA_Text_Contents, (IPTR)_(MSG_BTN_HOLD),
                         End),
@@ -1241,6 +1204,10 @@ int main(int argc, char **argv)
 
             DoMethod(wnd, MUIM_Notify, MUIA_Window_Activate, FALSE, (IPTR)app,
                 2, MUIM_Application_ReturnID, ID_WIN_INACTIVE);
+
+            /* Spacebar toggles Hold / Pause */
+            DoMethod(wnd, MUIM_Notify, MUIA_Window_InputEvent, (IPTR)"space", (IPTR)app,
+                2, MUIM_Application_ReturnID, ID_SPACE_KEY);
 
             DoMethod(knob_gain, MUIM_Notify, MUIA_Numeric_Value, MUIV_EveryTime, (IPTR)app,
                 2, MUIM_Application_ReturnID, ID_GAIN_CHANGED);
@@ -1293,6 +1260,10 @@ int main(int argc, char **argv)
                     UpdateLabels();
                     if (is_held || is_yielded || is_ahi_busy || is_file_mode) RefreshScopeDisplay();
                 }
+                else if (ret_id == ID_SPACE_KEY)
+                {
+                    set(btn_hold, MUIA_Selected, is_held ? FALSE : TRUE);
+                }
                 else if (ret_id == ID_HOLD_TOGGLED)
                 {
                     last_error_msg[0] = '\0';
@@ -1339,6 +1310,19 @@ int main(int argc, char **argv)
                 else if (ret_id == ID_PLAY_FILE)
                 {
                     PlayLoadedFile();
+                }
+                else if (ret_id == ID_MENU_ABOUT)
+                {
+                    IPTR args[] = { (IPTR)&version[6] };
+                    MUI_RequestA(app, wnd, 0,
+                        (CONST_STRPTR)_(MSG_MENU_ABOUT),
+                        (CONST_STRPTR)"_OK",
+                        (CONST_STRPTR)_(MSG_ABOUT_BODY),
+                        (APTR)args);
+                }
+                else if (ret_id == ID_MENU_ICONIFY)
+                {
+                    set(app, MUIA_Application_Iconified, TRUE);
                 }
                 else if (ret_id == ID_WIN_INACTIVE)
                 {
