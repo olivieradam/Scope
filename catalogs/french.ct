@@ -62,3 +62,18 @@ CàC : %lu%%
 MSG_MEAS_RMS
 Eff : %lu%%
 ;
+MSG_MENU_PROJECT
+Projet
+;
+MSG_MENU_ABOUT
+À propos...
+;
+MSG_MENU_ICONIFY
+Iconifier
+;
+MSG_MENU_QUIT
+Quitter
+;
+MSG_ABOUT_BODY
+%s\n\nOscilloscope temps réel AHI & Datatypes\n\nCopyright (C) 2026 The AROS Development Team
+;

@@ -60,3 +60,18 @@ Vpp: %lu%%
 MSG_MEAS_RMS (19//)
 RMS: %lu%%
 ;
+MSG_MENU_PROJECT (20//)
+Project
+;
+MSG_MENU_ABOUT (21//)
+About...
+;
+MSG_MENU_ICONIFY (22//)
+Iconify
+;
+MSG_MENU_QUIT (23//)
+Quit
+;
+MSG_ABOUT_BODY (24//)
+%s\n\nReal-time AHI & Datatypes Oscilloscope\n\nCopyright (C) 2026 The AROS Development Team
+;
