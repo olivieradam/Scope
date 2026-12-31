@@ -1,1 +1,2 @@
-The icon is a [magnific icon](https://www.magnific.com/icons)!
+- The icon is a [magnific icon](https://www.magnific.com/icons)!
+- The LED display font comes from [Aminet:text/bfont/ledfonts](https://aminet.net/package/text/bfont/ledfonts)
