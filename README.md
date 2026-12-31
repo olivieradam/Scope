@@ -13,8 +13,6 @@ It is tested on AROS x86_64 SMP, in a VirtualBox environment (Intel HDAudio adap
 
 The metamake file is using The AROS Build System, so copy/clone the files in a dir under AROS/contrib sources to compile it. 
 
-- Build the icon with: make contrib-sci-scope-icon
-
-- Build the binary with: make contrib-sci-scope
+- Build the binaries with: make contrib-sci-scope
 
 Files will be created under Extras/Multimedia/Scope
